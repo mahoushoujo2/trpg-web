@@ -1,11 +1,11 @@
 import { createClient } from '@supabase/supabase-js';
-import { emailForPlayerNumber } from './player-login.js';
+import { CHARACTER_CARD_LIMIT, parseCharacterCard } from './character-card.js';
+import authorizeKpSql from '../supabase/authorize-kp.sql?raw';
 
 const get = (id) => document.getElementById(id);
 const url = import.meta.env.VITE_SUPABASE_URL;
 const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 let client;
-let session;
 let channel;
 let peerId;
 let player;
@@ -23,12 +23,10 @@ const audio = get('audio');
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 
 function showError(error) {
-  const translations = {
-    'Invalid login credentials': '玩家编号或密码不正确。',
-    'Email not confirmed': '请让 KP 在 Supabase 后台确认这个账号。',
-  };
   const message = error?.message ?? error ?? '';
-  get('notice').textContent = translations[message] ?? message;
+  get('notice').textContent = error?.code === 'anonymous_provider_disabled'
+    ? '尚未启用匿名登录，请联系 KP。'
+    : message;
   get('notice').hidden = !message;
 }
 
@@ -40,6 +38,7 @@ function result(response) {
 async function perform(button, work) {
   if (button.disabled) return;
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
   showError();
   try {
     await work();
@@ -47,7 +46,18 @@ async function perform(button, work) {
     showError(error);
   } finally {
     button.disabled = false;
+    button.removeAttribute('aria-busy');
   }
+}
+
+function renderCharacter() {
+  get('identity').textContent = player.is_kp && player.name !== 'KP' ? player.name + ' · KP' : player.name;
+  get('show-card').hidden = player.is_kp;
+  get('music-form').hidden = !player.is_kp;
+  get('card-title').textContent = player.name;
+  get('card-spot').textContent = String(player.spot_hidden);
+  get('card-details').hidden = !player.character_card;
+  get('card-data').textContent = player.character_card ? JSON.stringify(player.character_card, null, 2) : '';
 }
 
 function choice(label, current, action) {
@@ -123,7 +133,7 @@ function renderScope() {
   )));
   if (contacts.length === 0) {
     const empty = document.createElement('p');
-    empty.textContent = '暂无可私聊的账号';
+    empty.textContent = '暂无联系人';
     get('contacts').append(empty);
   }
   renderMessages(true);
@@ -150,6 +160,7 @@ async function move(roomId) {
 function receivePlayer(updatedPlayer) {
   if (updatedPlayer.room_version <= player.room_version) return;
   player = updatedPlayer;
+  renderCharacter();
   renderScope();
 }
 
@@ -204,16 +215,22 @@ async function synchronize(current) {
   const [messages, track, ownPlayer] = await Promise.all([
     client.from('inbox').select('*').order('id', { ascending: false }).limit(200),
     client.from('music_state').select('*').eq('id', 1).single(),
-    client.from('players').select('*').eq('user_id', session.user.id).single(),
+    client.from('players').select('*').maybeSingle(),
   ]);
   if (current !== revision) return;
-  receivePlayer(result(ownPlayer));
+  const own = result(ownPlayer);
+  if (!own) {
+    exitGame();
+    showError('这个浏览器的角色记录已失效，请重新导入角色卡。');
+    return;
+  }
+  receivePlayer(own);
   mergeInbox(result(messages));
   receiveMusic(result(track));
 }
 
 function subscribe(current) {
-  const id = session.user.id;
+  const id = player.user_id;
   channel = client.channel('trpg:' + id);
   channel.on('postgres_changes', {
     event: 'INSERT', schema: 'public', table: 'inbox', filter: 'recipient_id=eq.' + id,
@@ -232,7 +249,8 @@ function subscribe(current) {
   });
   channel.subscribe((status) => {
     if (current !== revision) return;
-    get('connection').textContent = status === 'SUBSCRIBED' ? '实时已连接' : '正在重连…';
+    get('connection').textContent = status === 'SUBSCRIBED' ? '已连接' : '正在重连…';
+    get('connection').dataset.online = String(status === 'SUBSCRIBED');
     if (status === 'SUBSCRIBED') synchronize(current).catch((error) => {
       if (current === revision) showError(error);
     });
@@ -243,7 +261,6 @@ function exitGame() {
   ++revision;
   if (channel) void client.removeChannel(channel);
   channel = undefined;
-  session = undefined;
   player = undefined;
   peerId = undefined;
   music = undefined;
@@ -258,29 +275,32 @@ function exitGame() {
   get('message').value = '';
   get('track').value = '';
   get('identity').textContent = '';
-  get('logout').hidden = true;
+  get('card-data').textContent = '';
+  get('card-details').open = false;
+  if (get('character-dialog').open) get('character-dialog').close();
+  if (get('kp-dialog').open) get('kp-dialog').close();
+  get('session-bar').hidden = true;
   get('game').hidden = true;
   get('entry').hidden = false;
 }
 
-async function enterGame(nextSession) {
+async function enterGame() {
   exitGame();
-  session = nextSession;
   const current = revision;
-  get('logout').hidden = false;
   const [ownPlayer, allRooms, allContacts] = await Promise.all([
-    client.from('players').select('*').eq('user_id', session.user.id).maybeSingle(),
+    client.from('players').select('*').maybeSingle(),
     client.from('rooms').select('*').order('id'),
     client.rpc('trpg_contacts'),
   ]);
   if (current !== revision) return;
   player = result(ownPlayer);
-  if (!player) throw new Error('这个账号尚未加入跑团，请在 Supabase 中登记玩家。');
+  if (!player) return;
   rooms = result(allRooms);
   contacts = result(allContacts);
-  get('identity').textContent = player.name + (player.is_kp ? ' · KP' : '');
-  get('music-form').hidden = !player.is_kp;
+  get('session-bar').hidden = false;
+  renderCharacter();
   get('connection').textContent = '正在连接…';
+  get('connection').dataset.online = 'false';
   get('entry').hidden = true;
   get('game').hidden = false;
   renderScope();
@@ -288,25 +308,63 @@ async function enterGame(nextSession) {
   await synchronize(current);
 }
 
-get('login').addEventListener('submit', (event) => {
-  event.preventDefault();
-  void perform(event.submitter, async () => {
-    const data = new FormData(event.currentTarget);
-    const response = await client.auth.signInWithPassword({
-      email: emailForPlayerNumber(data.get('playerNumber')),
-      password: data.get('password'),
-    });
-    const { session: signedIn } = result(response);
-    get('login').reset();
-    await enterGame(signedIn);
+function withBrowserSession(work) {
+  const run = async () => {
+    const current = result(await client.auth.getSession()).session;
+    const session = current ?? result(await client.auth.signInAnonymously()).session;
+    if (!session) throw new Error('无法建立浏览器身份，请重试。');
+    return work(session);
+  };
+  return navigator.locks ? navigator.locks.request('trpg-import-character', run) : run();
+}
+
+async function importCharacter(file) {
+  if (file.size > CHARACTER_CARD_LIMIT) throw new Error('请选择 128 KB 以内的角色卡。');
+  const { name, spotHidden, card } = parseCharacterCard(await file.text());
+  const saved = await withBrowserSession(async () => result(await client.rpc('trpg_import_character', {
+    p_name: name,
+    p_spot_hidden: spotHidden,
+    p_card: card,
+  })));
+  if (player) receivePlayer(saved);
+  else await enterGame();
+}
+
+get('start-kp').addEventListener('click', (event) => {
+  void perform(event.currentTarget, async () => {
+    const browserId = await withBrowserSession((session) => session.user.id);
+    await enterGame();
+    if (player) return;
+    if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(browserId)) {
+      throw new Error('无法读取浏览器身份，请重试。');
+    }
+    get('kp-command').value = authorizeKpSql.replace('__BROWSER_USER_ID__', browserId);
+    get('kp-copy-status').textContent = '';
+    get('kp-dialog').showModal();
   });
 });
+get('copy-kp-command').addEventListener('click', async () => {
+  const command = get('kp-command');
+  try {
+    await navigator.clipboard.writeText(command.value);
+    get('kp-copy-status').textContent = '已复制。';
+  } catch {
+    command.focus();
+    command.select();
+    get('kp-copy-status').textContent = '已选中命令，可以手动复制。';
+  }
+});
 
-get('logout').addEventListener('click', (event) => {
-  void perform(event.currentTarget, async () => {
-    result(await client.auth.signOut({ scope: 'local' }));
-    exitGame();
-  });
+get('choose-card').addEventListener('click', () => get('card-file').click());
+get('show-card').addEventListener('click', () => get('character-dialog').showModal());
+get('replace-card').addEventListener('click', () => {
+  get('character-dialog').close();
+  get('card-file').click();
+});
+get('card-file').addEventListener('change', (event) => {
+  const [file] = event.currentTarget.files;
+  event.currentTarget.value = '';
+  if (file) void perform(get(player ? 'show-card' : 'choose-card'), () => importCharacter(file));
 });
 
 get('composer').addEventListener('submit', (event) => {
@@ -362,13 +420,19 @@ async function start() {
     get('setup').hidden = false;
     return;
   }
-  client = createClient(url, key, { auth: { storage: window.sessionStorage } });
-  const current = result(await client.auth.getSession()).session;
-  if (current) await enterGame(current);
-  else get('entry').hidden = false;
+  client = createClient(url, key, {
+    auth: {
+      storage: window.localStorage,
+      storageKey: 'trpg-browser-character:' + new URL(url).host,
+      detectSessionInUrl: false,
+    },
+  });
   client.auth.onAuthStateChange((event) => {
     if (event === 'SIGNED_OUT') exitGame();
   });
+  const current = result(await client.auth.getSession()).session;
+  if (current) await enterGame();
+  else exitGame();
 }
 
 start().catch(showError);

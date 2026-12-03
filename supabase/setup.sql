@@ -18,6 +18,8 @@ create table if not exists public.players (
   spot_hidden integer not null default 50 check (spot_hidden between 0 and 100)
 );
 
+alter table public.players add column if not exists character_card jsonb;
+
 create table if not exists public.inbox (
   id bigint generated always as identity primary key,
   recipient_id uuid not null references public.players (user_id) on delete cascade,
@@ -67,6 +69,47 @@ create policy trpg_read_inbox on public.inbox for select to authenticated
 drop policy if exists trpg_read_music on public.music_state;
 create policy trpg_read_music on public.music_state for select to authenticated
   using (exists (select 1 from public.players where user_id = (select auth.uid())));
+
+create or replace function public.trpg_import_character(p_name text, p_spot_hidden integer, p_card jsonb)
+returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  owner_id uuid := auth.uid();
+  character_name text := pg_catalog.btrim(p_name);
+  saved public.players%rowtype;
+begin
+  if owner_id is null then
+    raise exception '浏览器身份已失效，请刷新后重试';
+  end if;
+
+  if character_name is null or pg_catalog.char_length(character_name) not between 1 and 60 then
+    raise exception '角色名需要在 1 到 60 字之间';
+  end if;
+
+  if p_spot_hidden is null or p_spot_hidden not between 0 and 100 then
+    raise exception '侦查值需要在 0 到 100 之间';
+  end if;
+
+  if p_card is null or pg_catalog.jsonb_typeof(p_card) <> 'object'
+      or pg_catalog.octet_length(p_card::text) > 131072 then
+    raise exception '请上传 128 KB 以内的 JSON 角色卡';
+  end if;
+
+  insert into public.players (user_id, name, spot_hidden, character_card)
+  values (owner_id, character_name, p_spot_hidden, p_card)
+  on conflict (user_id) do update
+    set name = excluded.name, spot_hidden = excluded.spot_hidden,
+        character_card = excluded.character_card, room_version = players.room_version + 1
+  returning * into saved;
+
+  return pg_catalog.to_jsonb(saved);
+end;
+$$;
+
+revoke execute on function public.trpg_import_character(text, integer, jsonb)
+from public, anon, authenticated;
+grant execute on function public.trpg_import_character(text, integer, jsonb) to authenticated;
 
 create or replace function public.trpg_contacts()
 returns table (user_id uuid, name text)

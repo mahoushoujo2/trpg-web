@@ -1,34 +1,23 @@
-# 秘密跑团
+# 魔女审判跑团
 
 第一版包含两间测试房、房间聊天、玩家和 KP 私聊、基础侦查检定及全团背景音乐。两间房用按钮呈现，后续可以接到地图上的房间热区。
 
 ## 在 Supabase 上初始化
 
-1. 在你的 Supabase 项目打开 **SQL Editor → New query**，粘贴并运行 [supabase/setup.sql](supabase/setup.sql) 的全部内容。结果应包含「书房」和「走廊」。这段脚本也适用于已经建好这两间房的数据库。
-2. 在 **Authentication → Users → Add user → Create new user** 创建三个账号，使用下表的占位邮箱。勾选 **Auto Confirm User**，给每个账号设置不同的初始密码，再把编号和密码私下发给对应玩家。
+1. 在你的 Supabase 项目打开 **SQL Editor → New query**，运行 [supabase/setup.sql](supabase/setup.sql) 的全部内容。也可以在已设置好房间的项目上重新运行这份脚本。
+2. 在 Supabase Auth 中启用 **Anonymous sign-ins**。玩家第一次导入有效角色卡时，网页会为当前浏览器建立身份，之后从同一个浏览器打开自动加载。 [Supabase 匿名登录设置](https://supabase.com/docs/guides/auth/auth-anonymous)
 
-   | 网页登录编号 | Supabase 占位邮箱 | 角色 |
-   | --- | --- | --- |
-   | 01 | kp@example.com | KP |
-   | 02 | player-a@example.com | 玩家甲 |
-   | 03 | player-b@example.com | 玩家乙 |
+## 首次授权 KP
 
-3. 在 **SQL Editor** 运行下面的 SQL。已按上表创建账号时，可直接粘贴执行。例子里 KP 和玩家甲在书房，玩家乙在走廊。
+用你平时跑团的浏览器打开正式网站，点击 **KP 入口 → 复制授权命令**。在同一个 Supabase 项目的 **SQL Editor → New query** 粘贴并运行命令，然后刷新跑团网页。这个浏览器之后会自动以 KP 身份进入，无需角色卡。
 
-   ```sql
-   insert into public.players (user_id, name, is_kp, room_id)
-   select u.id, p.name, p.is_kp, p.room_id
-   from auth.users as u
-   join (values
-     ('kp@example.com', '主持人', true, 'study'),
-     ('player-a@example.com', '玩家甲', false, 'study'),
-     ('player-b@example.com', '玩家乙', false, 'hall')
-   ) as p(email, name, is_kp, room_id) on lower(u.email) = lower(p.email)
-   on conflict (user_id) do nothing
-   returning user_id, name, is_kp, room_id;
-   ```
+数据库只允许一个 KP。需要换浏览器时，先在 **Table Editor → players** 把旧记录的 `is_kp` 改成 `false`，再用新浏览器完成授权。
 
-   新账号首次登记时应返回三行。侦查技能默认 50，KP 可以在后台通过 `public.players.spot_hidden` 调整。
+## 角色卡
+
+网页直接导入 JSON，接收 `角色名` 或 `name` 作为角色名，以及 `技能.侦查`、`侦查`、`skills.侦查` 或 `spot_hidden` 作为侦查值。未填写侦查时默认 50，原始角色卡只对本人可读。 [角色卡格式示例](public/character-card.example.json)
+
+进入房间后可以从右上角的 **角色卡** 查看原文或重新导入。同一个浏览器之后会加载上次保存的角色。清除网站数据、换设备或换浏览器会建立新的身份，属于旧身份的房间私聊仍受权限限制。
 
 ## 本地运行
 
@@ -45,9 +34,7 @@ if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
 npm.cmd run dev
 ```
 
-浏览器打开终端给出的地址，输入玩家编号和对应密码。编号的前导零可省略，例如 `02` 和 `2` 都指同一个账号。可以用三个浏览器标签页登录不同账号，登录状态按标签页保存。
-
-从 `04` 起，占位邮箱按 `player-04@example.com`、`player-05@example.com` 的格式创建。创建账号后，用同样的登记 SQL 给它分配角色和初始房间，共用密码会让知道别人编号的玩家能登录对方账号。
+用浏览器打开终端给出的地址，点 **导入角色卡**。测试不同角色时，可以用不同的浏览器配置或无痕窗口。
 
 ## 联机验收
 

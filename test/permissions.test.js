@@ -29,10 +29,19 @@ test('room history, KP chats and music remain restricted at the database', async
     for (const id of [kp, alice, bob, outsider]) {
       await db.query('insert into auth.users values ($1)', [id]);
     }
+    const authorizeKp = await readFile(new URL('../supabase/authorize-kp.sql', import.meta.url), 'utf8');
+    await db.exec(authorizeKp.replace('__BROWSER_USER_ID__', kp));
+    await db.exec(authorizeKp.replace('__BROWSER_USER_ID__', kp));
+    assert.deepEqual(
+      (await db.query('select user_id, name, character_card from public.players where is_kp')).rows,
+      [{ user_id: kp, name: 'KP', character_card: null }],
+    );
+    await assert.rejects(db.exec(authorizeKp.replace('__BROWSER_USER_ID__', outsider)), /players_one_kp/);
+    await db.exec('rollback');
     await db.query(
-      `insert into public.players (user_id, name, room_id, is_kp)
-       values ($1, 'KP', 'study', true), ($2, '甲', 'study', false), ($3, '乙', 'hall', false)`,
-      [kp, alice, bob],
+      `insert into public.players (user_id, name, room_id)
+       values ($1, '甲', 'study'), ($2, '乙', 'hall')`,
+      [alice, bob],
     );
 
     async function asPlayer(id) {
@@ -89,9 +98,34 @@ test('room history, KP chats and music remain restricted at the database', async
     assert.deepEqual((await db.query('select * from public.music_state')).rows, []);
     await assert.rejects(send('未加入的账号发言', 'study'), /这个账号尚未加入跑团/);
 
+    const forgedCard = { 角色名: '旅人', 魔法: '静止', user_id: kp, is_kp: true };
+    const { rows: imported } = await db.query(
+      'select public.trpg_import_character($1, $2, $3) as player',
+      ['旅人', 70, JSON.stringify(forgedCard)],
+    );
+    assert.equal(imported[0].player.user_id, outsider);
+    assert.equal(imported[0].player.is_kp, false);
+    assert.deepEqual(imported[0].player.character_card, forgedCard);
+    assert.deepEqual(await messages(), []);
+    await assert.rejects(db.query('select public.trpg_set_music(null)'), /只有 KP/);
+
+    await db.query("select public.trpg_move('hall')");
+    await db.query('select public.trpg_import_character($1, $2, $3)', ['换名', 40, '{"角色名":"换名"}']);
+    assert.deepEqual(
+      (await db.query('select user_id, name, spot_hidden, room_id from public.players')).rows,
+      [{ user_id: outsider, name: '换名', spot_hidden: 40, room_id: 'hall' }],
+    );
+
+    await asPlayer(bob);
+    assert.deepEqual(
+      (await db.query('select character_card from public.players where user_id = $1', [outsider])).rows,
+      [],
+    );
+
     await db.exec('set role anon');
     await assert.rejects(db.query('select * from public.inbox'), /permission denied/);
     await assert.rejects(db.query('select * from public.trpg_contacts()'), /permission denied/);
+    await assert.rejects(db.query("select public.trpg_import_character('测试', 50, '{}')"), /permission denied/);
   } finally {
     await db.close();
   }
