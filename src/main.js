@@ -5,6 +5,7 @@ import authorizeKpSql from '../supabase/authorize-kp.sql?raw';
 const get = (id) => document.getElementById(id);
 const url = import.meta.env.VITE_SUPABASE_URL;
 const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+const kpSetup = new URLSearchParams(window.location.search).get('setup') === 'kp';
 let client;
 let channel;
 let peerId;
@@ -284,7 +285,7 @@ function exitGame() {
   get('entry').hidden = false;
 }
 
-async function enterGame() {
+async function enterGame({ kpOnly = false } = {}) {
   exitGame();
   const current = revision;
   const [ownPlayer, allRooms, allContacts] = await Promise.all([
@@ -293,8 +294,9 @@ async function enterGame() {
     client.rpc('trpg_contacts'),
   ]);
   if (current !== revision) return;
-  player = result(ownPlayer);
-  if (!player) return;
+  const own = result(ownPlayer);
+  if (!own || (kpOnly && !own.is_kp)) return;
+  player = own;
   rooms = result(allRooms);
   contacts = result(allContacts);
   get('session-bar').hidden = false;
@@ -333,7 +335,7 @@ async function importCharacter(file) {
 get('start-kp').addEventListener('click', (event) => {
   void perform(event.currentTarget, async () => {
     const browserId = await withBrowserSession((session) => session.user.id);
-    await enterGame();
+    await enterGame({ kpOnly: true });
     if (player) return;
     if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(browserId)) {
       throw new Error('无法读取浏览器身份，请重试。');
@@ -420,6 +422,8 @@ async function start() {
     get('setup').hidden = false;
     return;
   }
+  get('player-entry-actions').hidden = kpSetup;
+  get('start-kp').hidden = !kpSetup;
   client = createClient(url, key, {
     auth: {
       storage: window.localStorage,
@@ -431,7 +435,7 @@ async function start() {
     if (event === 'SIGNED_OUT') exitGame();
   });
   const current = result(await client.auth.getSession()).session;
-  if (current) await enterGame();
+  if (current) await enterGame({ kpOnly: kpSetup });
   else exitGame();
 }
 
