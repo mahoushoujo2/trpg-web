@@ -1,0 +1,17 @@
+{
+  "name": "trpg-room-chat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build --base=./",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.120.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
+    "vite": "8.4.1"
+  }
+}

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>秘密跑团</title>
+    <link rel="stylesheet" href="./src/style.css" />
+    <script type="module" src="./src/main.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <h1>秘密跑团</h1>
+      <div class="header-controls">
+        <span id="identity"></span>
+        <button id="logout" class="subtle" type="button" hidden>退出</button>
+      </div>
+    </header>
+    <p id="notice" class="notice" role="alert" hidden></p>
+
+    <main>
+      <section id="setup" class="entry panel" hidden>
+        <h2>连接 Supabase</h2>
+        <p>把项目的 Project URL 和 Publishable key 填入本地 <code>.env.local</code>，然后重启开发服务器。</p>
+      </section>
+
+      <section id="entry" class="entry panel" hidden>
+        <h2>进入跑团</h2>
+        <form id="login">
+          <label>玩家编号
+            <input name="playerNumber" type="text" inputmode="numeric" pattern="[0-9]{1,6}"
+              maxlength="6" autocomplete="username" placeholder="例如 02" required />
+          </label>
+          <label>密码 <input name="password" type="password" autocomplete="current-password" required /></label>
+          <button type="submit">登录</button>
+        </form>
+      </section>
+
+      <section id="game" class="game" hidden aria-label="跑团界面">
+        <aside class="sidebar panel">
+          <section aria-labelledby="room-heading">
+            <h2 id="room-heading">地图</h2>
+            <div id="rooms" class="room-list"></div>
+          </section>
+          <section aria-labelledby="private-heading">
+            <h2 id="private-heading">私聊</h2>
+            <div id="contacts" class="contact-list"></div>
+          </section>
+          <section class="music-controls" aria-labelledby="music-heading">
+            <h2 id="music-heading">背景音乐</h2>
+            <button id="audio-toggle" type="button" aria-pressed="false">开启音乐</button>
+            <form id="music-form" hidden>
+              <label>音频直链
+                <input id="track" name="track" type="url" placeholder="https://…/music.mp3" required />
+              </label>
+              <div class="music-actions">
+                <button type="submit">换歌</button>
+                <button type="button" id="stop-music" class="subtle">停止</button>
+              </div>
+            </form>
+          </section>
+        </aside>
+
+        <section class="chat panel" aria-labelledby="scope">
+          <header class="chat-header">
+            <h2 id="scope"></h2>
+            <span id="connection" role="status"></span>
+          </header>
+          <ol id="messages" class="messages" aria-label="聊天记录" aria-live="polite"></ol>
+          <form id="composer">
+            <label for="message">发言</label>
+            <div class="compose-row">
+              <input id="message" name="body" placeholder="输入发言、动作或 .ra 侦查" maxlength="1000" required />
+              <button type="submit">发送</button>
+            </div>
+          </form>
+        </section>
+      </section>
+    </main>
+
+    <audio id="audio" preload="none" loop></audio>
+  </body>
+</html>
