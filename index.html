@@ -11,7 +11,9 @@
     <header class="site-header" id="session-bar" hidden>
       <div class="header-controls">
         <span id="identity"></span>
+        <span id="campaign-status" role="status" hidden></span>
         <button id="show-card" class="subtle" type="button">角色卡</button>
+        <button id="begin-campaign" type="button" hidden>开团</button>
       </div>
     </header>
     <p id="notice" class="notice" role="alert" hidden></p>
@@ -25,8 +27,7 @@
       <section id="entry" class="entry panel" hidden>
         <h1>魔女审判</h1>
         <div id="player-entry-actions" class="entry-actions">
-          <button id="choose-card" type="button">导入角色卡</button>
-          <a href="./character-card.example.json" download>下载 JSON 示例</a>
+          <button id="choose-card" type="button">创建角色卡</button>
         </div>
         <button id="start-kp" type="button" hidden>KP 授权</button>
       </section>
@@ -72,7 +73,6 @@
       </section>
     </main>
 
-    <input id="card-file" type="file" accept=".json,application/json" hidden />
     <dialog id="kp-dialog" class="panel app-dialog" aria-labelledby="kp-title" aria-describedby="kp-instruction">
       <h2 id="kp-title">授权此浏览器</h2>
       <p id="kp-instruction">在 Supabase 的 SQL Editor 运行这段命令，然后刷新跑团网页。</p>
@@ -84,17 +84,79 @@
       </div>
     </dialog>
 
-    <dialog id="character-dialog" class="panel app-dialog" aria-labelledby="card-title">
-      <h2 id="card-title"></h2>
-      <dl><dt>侦查</dt><dd id="card-spot"></dd></dl>
-      <details id="card-details">
-        <summary>角色卡原文</summary>
-        <pre id="card-data"></pre>
-      </details>
+    <dialog id="start-dialog" class="panel app-dialog short-dialog" aria-labelledby="start-title">
+      <h2 id="start-title">开团</h2>
+      <p>开团后，玩家已保存的角色卡将锁定。</p>
+      <p id="start-error" class="form-error" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button id="replace-card" class="subtle" type="button">重新导入</button>
-        <form method="dialog"><button type="submit">关闭</button></form>
+        <form method="dialog"><button class="subtle" type="submit">取消</button></form>
+        <button id="confirm-start" type="button">确认开团</button>
       </div>
+    </dialog>
+
+    <dialog id="character-dialog" class="panel app-dialog card-dialog" aria-labelledby="card-title">
+      <form id="character-form">
+        <header class="card-heading">
+          <h2 id="card-title">魔女档案</h2>
+          <p id="card-state" role="status"></p>
+        </header>
+        <fieldset id="card-fields">
+          <legend class="sr-only">角色卡</legend>
+          <section class="card-section" aria-labelledby="card-basics">
+            <h3 id="card-basics">基本资料</h3>
+            <div class="card-grid card-basics">
+              <label>姓名<input name="姓名" maxlength="60" required autofocus /></label>
+              <label>年龄<input name="年龄" maxlength="20" /></label>
+              <label>身高<input name="身高" maxlength="20" /></label>
+              <label>体重<input name="体重" maxlength="20" /></label>
+              <label class="card-wide">性格概述<textarea name="性格概述" rows="2" maxlength="1500"></textarea></label>
+              <label class="card-wide">立绘链接<input name="立绘" type="url" placeholder="https://" maxlength="2048" /></label>
+              <img id="card-portrait" class="card-wide" alt="角色立绘" referrerpolicy="no-referrer" hidden />
+            </div>
+          </section>
+          <section class="card-section" aria-labelledby="card-talents">
+            <h3 id="card-talents">特长与爱好</h3>
+            <div class="card-grid">
+              <label>核心特长<input name="核心特长" maxlength="160" /></label>
+              <label>额外特长<input name="额外特长" maxlength="160" /></label>
+            </div>
+            <div class="card-grid card-hobbies">
+              <label>爱好 1<input name="爱好" maxlength="120" /></label>
+              <label>爱好 2<input name="爱好" maxlength="120" /></label>
+              <label>爱好 3<input name="爱好" maxlength="120" /></label>
+              <label>爱好 4<input name="爱好" maxlength="120" /></label>
+              <label>爱好 5<input name="爱好" maxlength="120" /></label>
+            </div>
+          </section>
+          <section class="card-section" aria-labelledby="card-attributes">
+            <h3 id="card-attributes">属性</h3>
+            <div class="card-grid card-attributes">
+              <label>体能<input name="体能" type="number" min="0" step="1" inputmode="numeric" placeholder="0" /></label>
+              <label>知识<input name="知识" type="number" min="0" step="1" inputmode="numeric" placeholder="0" /></label>
+              <label>观察<input name="观察" type="number" min="0" step="1" inputmode="numeric" placeholder="0" /></label>
+              <label>意志<input name="意志" type="number" min="0" step="1" inputmode="numeric" placeholder="0" /></label>
+            </div>
+            <output id="card-budget"></output>
+            <p class="card-note">初始 180 点。第二项特长扣 30 点，超过三项的爱好每项扣 15 点。单项属性第 51–80 点每点耗 2，81 点起每点耗 3。</p>
+          </section>
+          <section class="card-section" aria-labelledby="card-story">
+            <h3 id="card-story">原罪与魔法</h3>
+            <div class="card-grid">
+              <label>内心创伤（原罪）<textarea name="内心创伤" rows="3" maxlength="3000"></textarea></label>
+              <label>魔法<textarea name="魔法" rows="3" maxlength="3000"></textarea></label>
+              <label class="card-wide">身世背景<textarea name="身世背景" rows="4" maxlength="5000"></textarea></label>
+            </div>
+            <p class="card-note">魔女化进度 <output id="card-witch-progress">0 / 100</output></p>
+          </section>
+        </fieldset>
+        <footer class="card-footer">
+          <p id="card-error" class="form-error" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button id="close-card" class="subtle" type="button">关闭</button>
+            <button id="card-save" type="submit">保存角色卡</button>
+          </div>
+        </footer>
+      </form>
     </dialog>
 
     <audio id="audio" preload="none" loop></audio>

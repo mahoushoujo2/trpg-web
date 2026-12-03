@@ -44,14 +44,23 @@ create table if not exists public.music_state (
 insert into public.music_state (id) values (1)
 on conflict (id) do nothing;
 
+create table if not exists public.campaign_state (
+  id integer primary key check (id = 1),
+  started_at timestamptz
+);
+
+insert into public.campaign_state (id) values (1)
+on conflict (id) do nothing;
+
 alter table public.rooms enable row level security;
 alter table public.players enable row level security;
 alter table public.inbox enable row level security;
 alter table public.music_state enable row level security;
+alter table public.campaign_state enable row level security;
 
-revoke all on public.rooms, public.players, public.inbox, public.music_state
+revoke all on public.rooms, public.players, public.inbox, public.music_state, public.campaign_state
 from public, anon, authenticated;
-grant select on public.rooms, public.players, public.inbox, public.music_state
+grant select on public.rooms, public.players, public.inbox, public.music_state, public.campaign_state
 to authenticated;
 
 drop policy if exists trpg_read_own_player on public.players;
@@ -70,46 +79,114 @@ drop policy if exists trpg_read_music on public.music_state;
 create policy trpg_read_music on public.music_state for select to authenticated
   using (exists (select 1 from public.players where user_id = (select auth.uid())));
 
-create or replace function public.trpg_import_character(p_name text, p_spot_hidden integer, p_card jsonb)
+drop policy if exists trpg_read_campaign on public.campaign_state;
+create policy trpg_read_campaign on public.campaign_state for select to authenticated
+  using (true);
+
+drop function if exists public.trpg_import_character(text, integer, jsonb);
+
+create or replace function public.trpg_save_character(p_card jsonb)
 returns jsonb
 language plpgsql security definer set search_path = ''
 as $$
 declare
   owner_id uuid := auth.uid();
-  character_name text := pg_catalog.btrim(p_name);
+  character_name text := pg_catalog.btrim(p_card->>'姓名');
+  campaign_started_at timestamptz;
+  attribute_name text;
+  attribute_text text;
+  attribute_value integer;
+  points_used integer := 0;
+  points_available integer := 180;
   saved public.players%rowtype;
 begin
   if owner_id is null then
     raise exception '浏览器身份已失效，请刷新后重试';
   end if;
 
-  if character_name is null or pg_catalog.char_length(character_name) not between 1 and 60 then
+  if pg_catalog.jsonb_typeof(p_card) is distinct from 'object'
+      or pg_catalog.octet_length(p_card::text) > 131072 then
+    raise exception '角色卡内容无效或过长';
+  end if;
+
+  if pg_catalog.jsonb_typeof(p_card->'姓名') is distinct from 'string'
+      or pg_catalog.char_length(character_name) not between 1 and 60 then
     raise exception '角色名需要在 1 到 60 字之间';
   end if;
 
-  if p_spot_hidden is null or p_spot_hidden not between 0 and 100 then
-    raise exception '侦查值需要在 0 到 100 之间';
+  if pg_catalog.jsonb_typeof(p_card->'属性') is distinct from 'object'
+      or pg_catalog.jsonb_typeof(p_card->'爱好') is distinct from 'array' then
+    raise exception '请检查属性和爱好';
   end if;
 
-  if p_card is null or pg_catalog.jsonb_typeof(p_card) <> 'object'
-      or pg_catalog.octet_length(p_card::text) > 131072 then
-    raise exception '请上传 128 KB 以内的 JSON 角色卡';
+  if pg_catalog.jsonb_array_length(p_card->'爱好') > 5 then
+    raise exception '最多填写 5 项爱好';
   end if;
+
+  if nullif(pg_catalog.btrim(p_card->>'额外特长'), '') is not null then
+    points_available := points_available - 30;
+  end if;
+  points_available := points_available - 15 * greatest(0, pg_catalog.jsonb_array_length(p_card->'爱好') - 3);
+
+  foreach attribute_name in array array['体能', '知识', '观察', '意志'] loop
+    attribute_text := p_card->'属性'->>attribute_name;
+    if pg_catalog.jsonb_typeof(p_card->'属性'->attribute_name) is distinct from 'number'
+        or attribute_text !~ '^[0-9]{1,3}$' then
+      raise exception '属性需要填写非负整数';
+    end if;
+    attribute_value := attribute_text::integer;
+    points_used := points_used + least(attribute_value, 50)
+      + 2 * greatest(0, least(attribute_value, 80) - 50)
+      + 3 * greatest(0, attribute_value - 80);
+  end loop;
+  if points_used > points_available then
+    raise exception '属性点数已超出可用点数';
+  end if;
+
+  -- Keep the campaign phase stable until this save commits.
+  select started_at into strict campaign_started_at
+    from public.campaign_state where id = 1 for share;
 
   insert into public.players (user_id, name, spot_hidden, character_card)
-  values (owner_id, character_name, p_spot_hidden, p_card)
+  values (owner_id, character_name, least(100, (p_card->'属性'->>'观察')::integer), p_card)
   on conflict (user_id) do update
     set name = excluded.name, spot_hidden = excluded.spot_hidden,
         character_card = excluded.character_card, room_version = players.room_version + 1
+    where (campaign_started_at is null or players.character_card is null) and not players.is_kp
   returning * into saved;
+  if not found then
+    if campaign_started_at is not null then
+      raise sqlstate 'PT409' using message = '已经开团，角色卡已锁定';
+    end if;
+    raise exception 'KP 无需创建角色卡';
+  end if;
 
   return pg_catalog.to_jsonb(saved);
 end;
 $$;
 
-revoke execute on function public.trpg_import_character(text, integer, jsonb)
+create or replace function public.trpg_start_campaign()
+returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  state public.campaign_state%rowtype;
+begin
+  if not exists (select 1 from public.players where user_id = auth.uid() and is_kp) then
+    raise exception '只有 KP 可以开团';
+  end if;
+
+  update public.campaign_state
+  set started_at = coalesce(started_at, pg_catalog.clock_timestamp())
+  where id = 1 returning * into strict state;
+
+  return pg_catalog.to_jsonb(state);
+end;
+$$;
+
+revoke execute on function public.trpg_save_character(jsonb), public.trpg_start_campaign()
 from public, anon, authenticated;
-grant execute on function public.trpg_import_character(text, integer, jsonb) to authenticated;
+grant execute on function public.trpg_save_character(jsonb), public.trpg_start_campaign() to authenticated;
 
 create or replace function public.trpg_contacts()
 returns table (user_id uuid, name text)
@@ -247,6 +324,10 @@ begin
   if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime'
       and schemaname = 'public' and tablename = 'players') then
     alter publication supabase_realtime add table public.players;
+  end if;
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime'
+      and schemaname = 'public' and tablename = 'campaign_state') then
+    alter publication supabase_realtime add table public.campaign_state;
   end if;
 end;
 $$;

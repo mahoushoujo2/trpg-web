@@ -7,8 +7,9 @@ const kp = '10000000-0000-0000-0000-000000000001';
 const alice = '10000000-0000-0000-0000-000000000002';
 const bob = '10000000-0000-0000-0000-000000000003';
 const outsider = '10000000-0000-0000-0000-000000000004';
+const late = '10000000-0000-0000-0000-000000000005';
 
-test('room history, KP chats and music remain restricted at the database', async () => {
+test('room history, KP controls and character locks are enforced at the database', async () => {
   const db = new PGlite();
   try {
     await db.exec(`
@@ -22,11 +23,13 @@ test('room history, KP chats and music remain restricted at the database', async
       create table public.rooms (id text primary key, name text not null);
       insert into public.rooms values ('study', '书房'), ('hall', '走廊');
       create publication supabase_realtime;
+      create function public.trpg_import_character(text, integer, jsonb) returns integer
+        language sql as $$ select 0 $$;
     `);
     const migration = await readFile(new URL('../supabase/setup.sql', import.meta.url), 'utf8');
     await db.exec(migration);
     await db.exec(migration);
-    for (const id of [kp, alice, bob, outsider]) {
+    for (const id of [kp, alice, bob, outsider, late]) {
       await db.query('insert into auth.users values ($1)', [id]);
     }
     const authorizeKp = await readFile(new URL('../supabase/authorize-kp.sql', import.meta.url), 'utf8');
@@ -55,6 +58,17 @@ test('room history, KP chats and music remain restricted at the database', async
     async function send(body, room = null, peer = null) {
       await db.query('select public.trpg_send($1, $2, $3)', [body, room, peer]);
     }
+    function card(name, eye) {
+      return { 姓名: name, 爱好: [], 属性: { 体能: 0, 知识: 0, 观察: eye, 意志: 0 } };
+    }
+    async function save(value) {
+      const { rows } = await db.query('select public.trpg_save_character($1) as player', [JSON.stringify(value)]);
+      return rows[0].player;
+    }
+    async function startCampaign() {
+      const { rows } = await db.query('select public.trpg_start_campaign() as state');
+      return rows[0].state;
+    }
 
     await asPlayer(alice);
     await send('进房前的发言', 'study');
@@ -76,6 +90,8 @@ test('room history, KP chats and music remain restricted at the database', async
     await send('.ra 侦查', null, kp);
     await assert.rejects(send('给另一个玩家', null, bob), /私聊只开放/);
     await assert.rejects(db.query('select public.trpg_set_music(null)'), /只有 KP/);
+    await assert.rejects(startCampaign(), /只有 KP/);
+    await assert.rejects(db.query('update public.campaign_state set started_at = now()'), /permission denied/);
     await assert.rejects(db.query("update public.players set is_kp = true"), /permission denied/);
     await assert.rejects(db.query('insert into public.inbox default values'), /permission denied/);
 
@@ -98,19 +114,17 @@ test('room history, KP chats and music remain restricted at the database', async
     assert.deepEqual((await db.query('select * from public.music_state')).rows, []);
     await assert.rejects(send('未加入的账号发言', 'study'), /这个账号尚未加入跑团/);
 
-    const forgedCard = { 角色名: '旅人', 魔法: '静止', user_id: kp, is_kp: true };
-    const { rows: imported } = await db.query(
-      'select public.trpg_import_character($1, $2, $3) as player',
-      ['旅人', 70, JSON.stringify(forgedCard)],
-    );
-    assert.equal(imported[0].player.user_id, outsider);
-    assert.equal(imported[0].player.is_kp, false);
-    assert.deepEqual(imported[0].player.character_card, forgedCard);
+    const forgedCard = { ...card('旅人', 70), 魔法: '静止', user_id: kp, is_kp: true };
+    const created = await save(forgedCard);
+    assert.equal(created.user_id, outsider);
+    assert.equal(created.is_kp, false);
+    assert.deepEqual(created.character_card, forgedCard);
     assert.deepEqual(await messages(), []);
     await assert.rejects(db.query('select public.trpg_set_music(null)'), /只有 KP/);
 
     await db.query("select public.trpg_move('hall')");
-    await db.query('select public.trpg_import_character($1, $2, $3)', ['换名', 40, '{"角色名":"换名"}']);
+    await save(card('换名', 40));
+    await assert.rejects(save({ ...card('换名', 95), 额外特长: '园艺', 爱好: ['一', '二', '三', '四', '五'] }), /超出/);
     assert.deepEqual(
       (await db.query('select user_id, name, spot_hidden, room_id from public.players')).rows,
       [{ user_id: outsider, name: '换名', spot_hidden: 40, room_id: 'hall' }],
@@ -122,10 +136,30 @@ test('room history, KP chats and music remain restricted at the database', async
       [],
     );
 
+    await asPlayer(kp);
+    const started = await startCampaign();
+    assert.ok(started.started_at);
+    assert.deepEqual(await startCampaign(), started);
+    await asPlayer(outsider);
+    await assert.rejects(save(card('开团后改名', 65)), { code: 'PT409' });
+    assert.equal((await db.query('select name from public.players')).rows[0].name, '换名');
+    const stateRow = (await db.query('select * from public.campaign_state')).rows[0];
+    assert.equal(stateRow.id, started.id);
+    assert.equal(stateRow.started_at.getTime(), Date.parse(started.started_at));
+    await assert.rejects(db.query("select public.trpg_import_character('测试', 50, '{}')"), /does not exist/);
+
+    await asPlayer(late);
+    assert.equal((await save(card('迟到的调查员', 30))).name, '迟到的调查员');
+    await db.exec('reset role');
+    await db.exec(migration);
+    await asPlayer(late);
+    await assert.rejects(save(card('再改名', 31)), { code: 'PT409' });
+
     await db.exec('set role anon');
     await assert.rejects(db.query('select * from public.inbox'), /permission denied/);
     await assert.rejects(db.query('select * from public.trpg_contacts()'), /permission denied/);
-    await assert.rejects(db.query("select public.trpg_import_character('测试', 50, '{}')"), /permission denied/);
+    await assert.rejects(save(card('测试', 50)), /permission denied/);
+    await assert.rejects(startCampaign(), /permission denied/);
   } finally {
     await db.close();
   }

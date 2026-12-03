@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { CHARACTER_CARD_LIMIT, parseCharacterCard } from './character-card.js';
+import { ATTRIBUTE_NAMES, TEXT_FIELDS, buildCharacterCard, cardPoints, portraitUrl, readCardFields } from './character-card.js';
 import authorizeKpSql from '../supabase/authorize-kp.sql?raw';
 
 const get = (id) => document.getElementById(id);
@@ -10,6 +10,7 @@ let client;
 let channel;
 let peerId;
 let player;
+let campaign;
 let rooms = [];
 let contacts = [];
 let inbox = new Map();
@@ -21,14 +22,15 @@ let audioRevision = 0;
 let revision = 0;
 let moving = false;
 const audio = get('audio');
+const cardForm = get('character-form');
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 
-function showError(error) {
-  const message = error?.message ?? error ?? '';
-  get('notice').textContent = error?.code === 'anonymous_provider_disabled'
+function showError(error, target = get('notice')) {
+  const message = error?.code === 'anonymous_provider_disabled'
     ? '尚未启用匿名登录，请联系 KP。'
-    : message;
-  get('notice').hidden = !message;
+    : error?.message ?? error ?? '';
+  target.textContent = message;
+  target.hidden = !message;
 }
 
 function result(response) {
@@ -36,15 +38,16 @@ function result(response) {
   return response.data;
 }
 
-async function perform(button, work) {
+async function perform(button, work, errorTarget) {
   if (button.disabled) return;
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
   showError();
+  if (errorTarget) showError(null, errorTarget);
   try {
     await work();
   } catch (error) {
-    showError(error);
+    showError(error, errorTarget);
   } finally {
     button.disabled = false;
     button.removeAttribute('aria-busy');
@@ -55,10 +58,75 @@ function renderCharacter() {
   get('identity').textContent = player.is_kp && player.name !== 'KP' ? player.name + ' · KP' : player.name;
   get('show-card').hidden = player.is_kp;
   get('music-form').hidden = !player.is_kp;
-  get('card-title').textContent = player.name;
-  get('card-spot').textContent = String(player.spot_hidden);
-  get('card-details').hidden = !player.character_card;
-  get('card-data').textContent = player.character_card ? JSON.stringify(player.character_card, null, 2) : '';
+  renderCampaign();
+}
+
+function renderCampaign() {
+  const started = Boolean(campaign?.started_at);
+  const locked = started && Boolean(player?.character_card);
+  get('campaign-status').hidden = !campaign;
+  get('campaign-status').textContent = started ? '已开团' : '筹备中';
+  get('begin-campaign').hidden = !player?.is_kp || !campaign || started;
+  get('card-state').textContent = locked ? '已锁定' : '';
+  get('card-save').hidden = locked;
+  for (const field of get('card-fields').elements) field.readOnly = locked;
+}
+
+function updateCardBudget() {
+  const { used, available, remaining } = cardPoints(readCardFields(new FormData(cardForm)));
+  const output = get('card-budget');
+  output.textContent = '已用 ' + used + ' / ' + available + ' 点 · ' +
+    (remaining >= 0 ? '剩余 ' + remaining : '超出 ' + -remaining) + ' 点';
+  output.dataset.overBudget = String(remaining < 0);
+}
+
+function updatePortrait() {
+  const image = get('card-portrait');
+  const link = portraitUrl(cardForm.elements.namedItem('立绘').value);
+  image.hidden = !link;
+  if (link) image.src = link;
+  else image.removeAttribute('src');
+}
+
+function loadCharacterForm() {
+  const card = player?.character_card ?? {};
+  for (const name of TEXT_FIELDS) {
+    const value = name === '姓名' ? player?.name : card[name];
+    cardForm.elements.namedItem(name).value = value && typeof value === 'object'
+      ? JSON.stringify(value)
+      : value ?? '';
+  }
+  for (const name of ATTRIBUTE_NAMES) {
+    const value = card.属性?.[name] ?? (name === '观察' ? player?.spot_hidden : undefined);
+    cardForm.elements.namedItem(name).value = value ?? '';
+  }
+  for (const [index, input] of [...cardForm.querySelectorAll('[name="爱好"]')].entries()) {
+    input.value = Array.isArray(card.爱好) ? card.爱好[index] ?? '' : (index === 0 ? card.爱好 ?? '' : '');
+  }
+  get('card-witch-progress').textContent = (card.魔女化进度 ?? 0) + ' / 100';
+  showError(null, get('card-error'));
+  updateCardBudget();
+  updatePortrait();
+  renderCampaign();
+}
+
+function receiveCampaign(state) {
+  if (!state || (campaign?.started_at && !state.started_at)) return;
+  const justStarted = !campaign?.started_at && state.started_at;
+  campaign = state;
+  if (justStarted && player?.character_card && get('character-dialog').open) loadCharacterForm();
+  else renderCampaign();
+  if (state.started_at && get('start-dialog').open) get('start-dialog').close();
+}
+
+function readCampaign() {
+  return client.from('campaign_state').select('started_at').eq('id', 1).single();
+}
+
+function campaignResult(response) {
+  // An existing site can continue playing until the campaign migration is applied.
+  if (response.error?.code === 'PGRST205') return null;
+  return result(response);
 }
 
 function choice(label, current, action) {
@@ -213,19 +281,21 @@ function receiveMusic(row) {
 }
 
 async function synchronize(current) {
-  const [messages, track, ownPlayer] = await Promise.all([
+  const [messages, track, ownPlayer, state] = await Promise.all([
     client.from('inbox').select('*').order('id', { ascending: false }).limit(200),
     client.from('music_state').select('*').eq('id', 1).single(),
     client.from('players').select('*').maybeSingle(),
+    readCampaign(),
   ]);
   if (current !== revision) return;
   const own = result(ownPlayer);
   if (!own) {
     exitGame();
-    showError('这个浏览器的角色记录已失效，请重新导入角色卡。');
+    showError('这个浏览器的角色记录已失效，请重新创建角色卡。');
     return;
   }
   receivePlayer(own);
+  receiveCampaign(campaignResult(state));
   mergeInbox(result(messages));
   receiveMusic(result(track));
 }
@@ -248,6 +318,13 @@ function subscribe(current) {
   }, (event) => {
     if (current === revision) receivePlayer(event.new);
   });
+  if (campaign) {
+    channel.on('postgres_changes', {
+      event: 'UPDATE', schema: 'public', table: 'campaign_state', filter: 'id=eq.1',
+    }, (event) => {
+      if (current === revision) receiveCampaign(event.new);
+    });
+  }
   channel.subscribe((status) => {
     if (current !== revision) return;
     get('connection').textContent = status === 'SUBSCRIBED' ? '已连接' : '正在重连…';
@@ -263,6 +340,7 @@ function exitGame() {
   if (channel) void client.removeChannel(channel);
   channel = undefined;
   player = undefined;
+  campaign = undefined;
   peerId = undefined;
   music = undefined;
   musicEnabled = false;
@@ -276,10 +354,11 @@ function exitGame() {
   get('message').value = '';
   get('track').value = '';
   get('identity').textContent = '';
-  get('card-data').textContent = '';
-  get('card-details').open = false;
   if (get('character-dialog').open) get('character-dialog').close();
   if (get('kp-dialog').open) get('kp-dialog').close();
+  if (get('start-dialog').open) get('start-dialog').close();
+  cardForm.reset();
+  get('card-portrait').removeAttribute('src');
   get('session-bar').hidden = true;
   get('game').hidden = true;
   get('entry').hidden = false;
@@ -288,10 +367,11 @@ function exitGame() {
 async function enterGame({ kpOnly = false } = {}) {
   exitGame();
   const current = revision;
-  const [ownPlayer, allRooms, allContacts] = await Promise.all([
+  const [ownPlayer, allRooms, allContacts, state] = await Promise.all([
     client.from('players').select('*').maybeSingle(),
     client.from('rooms').select('*').order('id'),
     client.rpc('trpg_contacts'),
+    readCampaign(),
   ]);
   if (current !== revision) return;
   const own = result(ownPlayer);
@@ -299,6 +379,7 @@ async function enterGame({ kpOnly = false } = {}) {
   player = own;
   rooms = result(allRooms);
   contacts = result(allContacts);
+  campaign = campaignResult(state);
   get('session-bar').hidden = false;
   renderCharacter();
   get('connection').textContent = '正在连接…';
@@ -317,19 +398,28 @@ function withBrowserSession(work) {
     if (!session) throw new Error('无法建立浏览器身份，请重试。');
     return work(session);
   };
-  return navigator.locks ? navigator.locks.request('trpg-import-character', run) : run();
+  return navigator.locks ? navigator.locks.request('trpg-browser-session', run) : run();
 }
 
-async function importCharacter(file) {
-  if (file.size > CHARACTER_CARD_LIMIT) throw new Error('请选择 128 KB 以内的角色卡。');
-  const { name, spotHidden, card } = parseCharacterCard(await file.text());
-  const saved = await withBrowserSession(async () => result(await client.rpc('trpg_import_character', {
-    p_name: name,
-    p_spot_hidden: spotHidden,
-    p_card: card,
-  })));
-  if (player) receivePlayer(saved);
-  else await enterGame();
+async function saveCharacter() {
+  const current = revision;
+  const card = buildCharacterCard(new FormData(cardForm), player?.character_card);
+  const response = await withBrowserSession(() => client.rpc('trpg_save_character', { p_card: card }));
+  if (current !== revision) return;
+  if (response.error?.code === 'PGRST202') throw new Error('服务器尚未更新角色卡功能，请联系 KP。');
+  if (response.error?.code === 'PT409') {
+    const state = await readCampaign();
+    if (current !== revision) return;
+    if (!state.error) receiveCampaign(state.data);
+  }
+  const saved = result(response);
+  if (player) {
+    receivePlayer(saved);
+    if (get('card-save').hidden) loadCharacterForm();
+    else get('card-state').textContent = '已保存';
+  } else {
+    await enterGame();
+  }
 }
 
 get('start-kp').addEventListener('click', (event) => {
@@ -357,16 +447,35 @@ get('copy-kp-command').addEventListener('click', async () => {
   }
 });
 
-get('choose-card').addEventListener('click', () => get('card-file').click());
-get('show-card').addEventListener('click', () => get('character-dialog').showModal());
-get('replace-card').addEventListener('click', () => {
-  get('character-dialog').close();
-  get('card-file').click();
+function openCharacterForm() {
+  loadCharacterForm();
+  get('character-dialog').showModal();
+}
+
+get('choose-card').addEventListener('click', openCharacterForm);
+get('show-card').addEventListener('click', openCharacterForm);
+get('close-card').addEventListener('click', () => get('character-dialog').close());
+cardForm.addEventListener('input', () => {
+  get('card-state').textContent = '';
+  showError(null, get('card-error'));
+  updateCardBudget();
 });
-get('card-file').addEventListener('change', (event) => {
-  const [file] = event.currentTarget.files;
-  event.currentTarget.value = '';
-  if (file) void perform(get(player ? 'show-card' : 'choose-card'), () => importCharacter(file));
+cardForm.elements.namedItem('立绘').addEventListener('change', updatePortrait);
+cardForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!get('card-save').hidden) void perform(get('card-save'), saveCharacter, get('card-error'));
+});
+
+get('begin-campaign').addEventListener('click', () => {
+  showError(null, get('start-error'));
+  get('start-dialog').showModal();
+});
+get('confirm-start').addEventListener('click', (event) => {
+  void perform(event.currentTarget, async () => {
+    const current = revision;
+    const state = result(await client.rpc('trpg_start_campaign'));
+    if (current === revision) receiveCampaign(state);
+  }, get('start-error'));
 });
 
 get('composer').addEventListener('submit', (event) => {
